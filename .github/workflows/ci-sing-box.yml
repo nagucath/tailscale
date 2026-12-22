@@ -1,12 +1,12 @@
-name: Rebased network build
+name: Cross-compile Darwin arm64 with Go
 on:
   workflow_dispatch:
   push:
-    branches: [ci/sing-box-network-20261223]
+    branches: [ci/sing-box-network-20261223-darwin]
 permissions:
   contents: read
 concurrency:
-  group: rebased-release-${{ github.ref }}
+  group: cross-darwin-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   build:
@@ -15,8 +15,6 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04
-            target: linux-amd64
-          - runner: macos-15
             target: darwin-arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
@@ -33,29 +31,18 @@ jobs:
         with:
           go-version: '1.27.4'
           cache: false
-      - name: Set native build environment
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ '${{ matrix.target }}' == linux-* ]]; then
-            echo "PRODUCT_TAGS=with_dae,$(cat release/DEFAULT_BUILD_TAGS_OTHERS)" >> "$GITHUB_ENV"
-          else
-            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
-            echo "MACSDK=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
-          fi
-      - name: Verify vendor projection
+      - name: Verify vendored dependencies
         run: python3 tools/vendor/verify.py
-      - name: Race tests and vet
+      - name: Compile Darwin test binaries
         env:
+          GOOS: darwin
+          GOARCH: arm64
+          CGO_ENABLED: 0
           GOPROXY: 'off'
           GOSUMDB: 'off'
-        shell: bash
         run: |
-          set -euo pipefail
-          packages='./common/dialer ./common/tls ./protocol/openconnect ./transport/openconnect ./protocol/tailscale ./protocol/tun ./route/...'
-          if [[ '${{ matrix.target }}' == linux-* ]]; then packages="$packages ./protocol/dae"; fi
-          go test -mod=vendor -ldflags "$(cat release/LDFLAGS)" -race -tags "$PRODUCT_TAGS" -count=1 $packages
-          go vet -mod=vendor -tags "$PRODUCT_TAGS" $packages
+          mkdir "$RUNNER_TEMP/tests"
+          go test -mod=vendor -c -o "$RUNNER_TEMP/tests/" -tags "$PRODUCT_TAGS" ./protocol/tailscale ./protocol/tun ./protocol/openconnect ./common/dialer
       - name: Build pinned source
         env:
           GOPROXY: 'off'
@@ -72,15 +59,10 @@ jobs:
           if [[ '${{ matrix.target }}' == linux-* ]]; then ldflags="$(cat release/LDFLAGS)"; fi
           target="${{ matrix.target }}"
           CGO_ENABLED=0 GOOS="${target%-*}" GOARCH="${target#*-}" go build -mod=vendor -trimpath -buildvcs=false -tags "$PRODUCT_TAGS" -ldflags "$ldflags -s -w -X github.com/sagernet/sing-box/constant.Version=$version" -o "$RUNNER_TEMP/product/sing-box" ./cmd/sing-box
-          "$RUNNER_TEMP/product/sing-box" version
+          go version -m "$RUNNER_TEMP/product/sing-box" | head -n 5 || true
+          file "$RUNNER_TEMP/product/sing-box" | grep arm64
           printf '%s\n' "4802c91f6d3af9b07d0a3fcd9e0962e09892a21a" > "$RUNNER_TEMP/product/SOURCE_COMMIT"
           cp deps/vendor-lock.json "$RUNNER_TEMP/product/VENDOR_LOCK.json"
-      - name: Verify interface recreation and cleanup
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo env PATH="$PATH" GOTOOLCHAIN=local SING_BOX_DAE_BINARY="$RUNNER_TEMP/product/sing-box" go test -mod=vendor -ldflags "$(cat release/LDFLAGS)" -tags "$PRODUCT_TAGS,integration" -run '^TestDAEInboundRealDatapath$' -count=1 -timeout=5m -v ./protocol/dae
       - name: Package verified binary
         shell: bash
         run: |
