@@ -1,12 +1,12 @@
-name: Rebased network build
+name: macOS system TUN, scoped exit and routing tests
 on:
   workflow_dispatch:
   push:
-    branches: [ci/sing-box-network-20261223]
+    branches: [ci/sing-box-network-20261223-macos]
 permissions:
   contents: read
 concurrency:
-  group: rebased-release-${{ github.ref }}
+  group: macos-network-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   build:
@@ -14,10 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            target: linux-amd64
-          - runner: macos-15
-            target: darwin-arm64
+          - runner: macos-15-intel
+            target: darwin-amd64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     env:
@@ -54,44 +52,5 @@ jobs:
           set -euo pipefail
           packages='./common/dialer ./common/tls ./protocol/openconnect ./transport/openconnect ./protocol/tailscale ./protocol/tun ./route/...'
           if [[ '${{ matrix.target }}' == linux-* ]]; then packages="$packages ./protocol/dae"; fi
-          go test -mod=vendor -ldflags "$(cat release/LDFLAGS)" -race -tags "$PRODUCT_TAGS" -count=1 $packages
+          go test -v -mod=vendor -ldflags "$(cat release/LDFLAGS)" -race -tags "$PRODUCT_TAGS" -count=1 $packages
           go vet -mod=vendor -tags "$PRODUCT_TAGS" $packages
-      - name: Build pinned source
-        env:
-          GOPROXY: 'off'
-          GOSUMDB: 'off'
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="1.15.0-dev.20261222-nagucath.1"
-          mkdir -p "$RUNNER_TEMP/product" "$RUNNER_TEMP/source"
-          git archive HEAD | tar -x -C "$RUNNER_TEMP/source"
-          cd "$RUNNER_TEMP/source"
-          python3 tools/vendor/verify.py
-          ldflags=''
-          if [[ '${{ matrix.target }}' == linux-* ]]; then ldflags="$(cat release/LDFLAGS)"; fi
-          target="${{ matrix.target }}"
-          CGO_ENABLED=0 GOOS="${target%-*}" GOARCH="${target#*-}" go build -mod=vendor -trimpath -buildvcs=false -tags "$PRODUCT_TAGS" -ldflags "$ldflags -s -w -X github.com/sagernet/sing-box/constant.Version=$version" -o "$RUNNER_TEMP/product/sing-box" ./cmd/sing-box
-          "$RUNNER_TEMP/product/sing-box" version
-          printf '%s\n' "4802c91f6d3af9b07d0a3fcd9e0962e09892a21a" > "$RUNNER_TEMP/product/SOURCE_COMMIT"
-          cp deps/vendor-lock.json "$RUNNER_TEMP/product/VENDOR_LOCK.json"
-      - name: Verify interface recreation and cleanup
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo env PATH="$PATH" GOTOOLCHAIN=local SING_BOX_DAE_BINARY="$RUNNER_TEMP/product/sing-box" go test -mod=vendor -ldflags "$(cat release/LDFLAGS)" -tags "$PRODUCT_TAGS,integration" -run '^TestDAEInboundRealDatapath$' -count=1 -timeout=5m -v ./protocol/dae
-      - name: Package verified binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/product"
-          shasum -a 256 sing-box SOURCE_COMMIT VENDOR_LOCK.json > SHA256SUMS
-          tar -czf "$RUNNER_TEMP/sing-box-v1.15.0-dev.20261222-nagucath.1-${{ matrix.target }}.tar.gz" sing-box SOURCE_COMMIT VENDOR_LOCK.json SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        id: artifact
-        with:
-          name: sing-box-${{ matrix.target }}-4802c91f6d3af9b07d0a3fcd9e0962e09892a21a
-          path: ${{ runner.temp }}/sing-box-v1.15.0-dev.20261222-nagucath.1-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
-          retention-days: 5
