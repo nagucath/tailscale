@@ -1,0 +1,57 @@
+name: Native network release
+on:
+  push:
+    branches: [network/fix/cgnat-1.106.7]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  RELEASE_TAG: v1.106.7-nagucath.1
+  GOTOOLCHAIN: local
+jobs:
+  product:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Check discovery and firewall behavior
+        run: |
+          set -euo pipefail
+          test "$(cat VERSION.txt)" = 1.106.7
+          go test -count=1 -v -run 'CGNAT|TestLocalAddressesPreservesFallbacks|TestClearTailscaleInterfaceProps|Test_endpoint_handlePongConnLocked' ./net/netmon ./util/linuxfw ./wgengine/magicsock
+          go test -c -tags cgnat_integration -o "$RUNNER_TEMP/cgnat.test" ./util/linuxfw
+          bash scripts/test-cgnat-kernel.sh "$RUNNER_TEMP/cgnat.test"
+      - name: Build native release
+        shell: bash
+        run: |
+          set -euo pipefail
+          target='${{ matrix.target }}'
+          version=${RELEASE_TAG#v}
+          mkdir -p "$RUNNER_TEMP/product"
+          for command in tailscale tailscaled; do
+            CGO_ENABLED=0 GOOS="${target%-*}" GOARCH="${target#*-}" go build -trimpath -buildvcs=false -ldflags "-s -w -X tailscale.com/version.longStamp=$version-${GITHUB_SHA:0:8} -X tailscale.com/version.shortStamp=$version" -o "$RUNNER_TEMP/product/$command" "./cmd/$command"
+          done
+          "$RUNNER_TEMP/product/tailscale" version
+          git rev-parse HEAD > "$RUNNER_TEMP/product/SOURCE_COMMIT"
+          echo d2641f8fb86254fe12d145ff57e6846603ef0257 > "$RUNNER_TEMP/product/UPSTREAM_COMMIT"
+          cd "$RUNNER_TEMP/product"
+          shasum -a 256 tailscale tailscaled SOURCE_COMMIT UPSTREAM_COMMIT > SHA256SUMS
+          tar -czf "$RUNNER_TEMP/tailscale-$RELEASE_TAG-$target.tar.gz" tailscale tailscaled SOURCE_COMMIT UPSTREAM_COMMIT SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tailscale-${{ matrix.target }}
+          path: ${{ runner.temp }}/tailscale-${{ env.RELEASE_TAG }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 5
