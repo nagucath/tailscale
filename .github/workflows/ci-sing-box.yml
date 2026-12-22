@@ -1,60 +1,97 @@
-name: Generate rebased vendor
+name: Rebased network build
 on:
   workflow_dispatch:
   push:
     branches: [ci/sing-box-network-20261223]
-    paths-ignore: ['vendor/**', 'deps/vendor-lock.json', 'go.sum', 'go.mod']
 permissions:
   contents: read
 concurrency:
-  group: upstream-materialize-${{ github.ref }}
+  group: rebased-release-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  generate:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 32
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-amd64
+          - runner: macos-15
+            target: darwin-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
     env:
       GOTOOLCHAIN: local
-      GOWORK: 'off'
+      PRODUCT_TAGS: with_dae,with_gvisor,with_openconnect,with_quic,with_wireguard,with_utls,with_clash_api,with_tailscale
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: nagucath/sing-box
-          ref: b74243d7bf1180469d8843a09de26b428320c538
+          ref: 4802c91f6d3af9b07d0a3fcd9e0962e09892a21a
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.4'
           cache: false
-      - name: Materialize authoritative sources
+      - name: Set native build environment
+        shell: bash
         run: |
           set -euo pipefail
-          git submodule update --init --depth 1 third_party/dae third_party/tailscale
-          python3 tools/vendor/materialize.py --keep-work
-          git add -f vendor go.mod go.sum deps/vendor-lock.json
-          mkdir -p "$RUNNER_TEMP/projection"
-          output="$RUNNER_TEMP/projection"
-          git write-tree --prefix=vendor/ > "$output/vendor.tree"
-          git pack-objects --stdout --revs < "$output/vendor.tree" > "$output/vendor.pack"
-          cp go.mod go.sum deps/vendor-lock.json "$output"
-          gofmt -w protocol/tun/inbound.go protocol/openconnect/client.go protocol/tailscale/{dataplane_mode,dataplane_mode_test,system_routes_darwin_test,endpoint}.go
-          git diff --binary -- protocol > "$output/format.patch"
+          if [[ '${{ matrix.target }}' == linux-* ]]; then
+            echo "PRODUCT_TAGS=with_dae,$(cat release/DEFAULT_BUILD_TAGS_OTHERS)" >> "$GITHUB_ENV"
+          else
+            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+            echo "MACSDK=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          fi
+      - name: Verify vendor projection
+        run: python3 tools/vendor/verify.py
+      - name: Race tests and vet
+        env:
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages='./common/dialer ./common/tls ./protocol/openconnect ./transport/openconnect ./protocol/tailscale ./protocol/tun ./route/...'
+          if [[ '${{ matrix.target }}' == linux-* ]]; then packages="$packages ./protocol/dae"; fi
+          go test -mod=vendor -ldflags "$(cat release/LDFLAGS)" -race -tags "$PRODUCT_TAGS" -count=1 $packages
+          go vet -mod=vendor -tags "$PRODUCT_TAGS" $packages
+      - name: Build pinned source
+        env:
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="1.15.0-dev.20261222-nagucath.1"
+          mkdir -p "$RUNNER_TEMP/product" "$RUNNER_TEMP/source"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          python3 tools/vendor/verify.py
+          ldflags=''
+          if [[ '${{ matrix.target }}' == linux-* ]]; then ldflags="$(cat release/LDFLAGS)"; fi
+          target="${{ matrix.target }}"
+          CGO_ENABLED=0 GOOS="${target%-*}" GOARCH="${target#*-}" go build -mod=vendor -trimpath -buildvcs=false -tags "$PRODUCT_TAGS" -ldflags "$ldflags -s -w -X github.com/sagernet/sing-box/constant.Version=$version" -o "$RUNNER_TEMP/product/sing-box" ./cmd/sing-box
+          "$RUNNER_TEMP/product/sing-box" version
+          printf '%s\n' "4802c91f6d3af9b07d0a3fcd9e0962e09892a21a" > "$RUNNER_TEMP/product/SOURCE_COMMIT"
+          cp deps/vendor-lock.json "$RUNNER_TEMP/product/VENDOR_LOCK.json"
+      - name: Verify interface recreation and cleanup
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo env PATH="$PATH" GOTOOLCHAIN=local SING_BOX_DAE_BINARY="$RUNNER_TEMP/product/sing-box" go test -mod=vendor -ldflags "$(cat release/LDFLAGS)" -tags "$PRODUCT_TAGS,integration" -run '^TestDAEInboundRealDatapath$' -count=1 -timeout=5m -v ./protocol/dae
+      - name: Package verified binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/product"
+          shasum -a 256 sing-box SOURCE_COMMIT VENDOR_LOCK.json > SHA256SUMS
+          tar -czf "$RUNNER_TEMP/sing-box-v1.15.0-dev.20261222-nagucath.1-${{ matrix.target }}.tar.gz" sing-box SOURCE_COMMIT VENDOR_LOCK.json SHA256SUMS
       - uses: actions/upload-artifact@v4
+        id: artifact
         with:
-          name: vendor-b74243d7bf1180469d8843a09de26b428320c538
-          path: ${{ runner.temp }}/projection/
+          name: sing-box-${{ matrix.target }}-4802c91f6d3af9b07d0a3fcd9e0962e09892a21a
+          path: ${{ runner.temp }}/sing-box-v1.15.0-dev.20261222-nagucath.1-${{ matrix.target }}.tar.gz
           if-no-files-found: error
-          retention-days: 3
-      - name: Verify embedded discovery, H3C, DAE and TUN
-        run: |
-          set -euo pipefail
-          (cd .vendor-work/tailscale && go test -mod=mod -count=1 -run 'TestCGNATUnderlayDiscovery|TestPreferIPv6WithoutChangingPong' -v ./internal/transport)
-          python3 tools/vendor/verify.py --require-source
-          python3 -m unittest discover -s tools/vendor -v
-          python3 patches/sing-openconnect/run.py test
-      - name: Check the Linux product
-        run: |
-          set -euo pipefail
-          tags="with_dae,$(cat release/DEFAULT_BUILD_TAGS_OTHERS)"
-          go test -mod=vendor -tags "$tags" -count=1 ./protocol/dae ./protocol/tailscale ./protocol/tun ./route/... ./common/dialer ./protocol/openconnect
-          CGO_ENABLED=0 go build -mod=vendor -tags "$tags" -ldflags "$(cat release/LDFLAGS)" -o "$RUNNER_TEMP/sing-box" ./cmd/sing-box
+          retention-days: 5
